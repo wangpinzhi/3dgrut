@@ -16,6 +16,7 @@
 #pragma once
 
 #include <limits>
+#include <type_traits>
 
 #define MAX_INT32 0x7FFFFFFF
 
@@ -81,14 +82,14 @@ inline __host__ __device__ T normalized(T x) {
 
 // ===============================================================
 // Convert by reducing the dimension
-template <typename T>
+template <typename T, typename std::enable_if<!std::is_arithmetic<T>::value, int>::type = 0>
 inline __host__ __device__ float2 make_float2(T x) {
-    return make_float2(x.x, x.y);
+    return ::make_float2(x.x, x.y);
 }
 
-template <typename T>
+template <typename T, typename std::enable_if<!std::is_arithmetic<T>::value, int>::type = 0>
 inline __host__ __device__ float3 make_float3(T x) {
-    return make_float3(x.x, x.y, x.z);
+    return ::make_float3(x.x, x.y, x.z);
 }
 
 // ===============================================================

@@ -92,7 +92,7 @@ radianceFromSpH(int deg, const float3* sphCoefficients, const float3& rdir, bool
         }
     }
     rad += 0.5f;
-    return clamped ? maxf3(rad, make_float3(0.0f)) : rad;
+    return clamped ? maxf3(rad, make_float3(0.0f, 0.0f, 0.0f)) : rad;
 }
 
 template <bool Atomic = false>
@@ -554,7 +554,8 @@ __device__ inline void processHitBwd(
         //
         // ===> d_hitT / d_gsqdist = weight / (2*gdist)
         // ===> d_gsqdist / d_grds =  2 * grds
-        const float3 grdsRayHitGrd = gsqdist > 0.0f ? ((2 * grds * weight) / (2 * gdist)) * integratedDepthGrad : make_float3(0.0f);
+        const float3 grdsRayHitGrd =
+            gsqdist > 0.0f ? ((2 * grds * weight) / (2 * gdist)) * integratedDepthGrad : make_float3(0.0f, 0.0f, 0.0f);
 
         // ---> grds = gscl * grd * dot(grd, -1 * gro)
         //
@@ -595,8 +596,8 @@ __device__ inline void processHitBwd(
         // >>> rayRadiance = accumulatedRayRad + weigth * rayRad + (1-galpha)*transmit * residualRayRad
         const float3 rayRad = weight * grad;
         radiance += rayRad;
-        const float3 residualRayRad = maxf3((nextTransmit <= minTransmittance ? make_float3(0) : (integratedRadiance - radiance) / nextTransmit),
-                                            make_float3(0));
+        const float3 residualRayRad = maxf3((nextTransmit <= minTransmittance ? make_float3(0.0f, 0.0f, 0.0f) : (integratedRadiance - radiance) / nextTransmit),
+                                            make_float3(0.0f, 0.0f, 0.0f));
 
         // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
         // ---> rayDns = 1 - prevTrm * (1-galpha) * nextTrm

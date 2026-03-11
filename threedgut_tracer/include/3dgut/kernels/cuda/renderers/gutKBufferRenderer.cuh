@@ -524,9 +524,9 @@ struct GUTKBufferRenderer : Params {
 
                 DensityRawParameters densityRawParametersGrad;
                 densityRawParametersGrad.density    = 0.0f;
-                densityRawParametersGrad.position   = make_float3(0.0f);
+                densityRawParametersGrad.position   = make_float3(0.0f, 0.0f, 0.0f);
                 densityRawParametersGrad.quaternion = make_float4(0.0f);
-                densityRawParametersGrad.scale      = make_float3(0.0f);
+                densityRawParametersGrad.scale      = make_float3(0.0f, 0.0f, 0.0f);
 
                 TFeaturesVec featuresGrad = TFeaturesVec::zero();
 
