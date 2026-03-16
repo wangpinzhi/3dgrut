@@ -1,0 +1,10 @@
+method: pandaset
+min_points_per_actor: 200
+max_points_per_group: 100000
+max_static_points: 2000000
+# fallback random settings when lidar points are unavailable
+num_gaussians: 100000
+xyz_max: 1.5
+xyz_min: -1.5
+
+observation_scale_factor: 0.01

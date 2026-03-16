@@ -213,7 +213,8 @@ class Tracer:
             )
             self.num_update_bvh = 0 if rebuild_bvh else self.num_update_bvh + 1
 
-    def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0):
+    def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0, positions_override=None):
+        mog_positions = positions_override if positions_override is not None else gaussians.positions
         num_gaussians = gaussians.num_gaussians
         with torch.cuda.nvtx.range(f"model.forward({num_gaussians} gaussians)"):
 
@@ -226,7 +227,7 @@ class Tracer:
                 gpu_batch.T_to_world.contiguous(),
                 gpu_batch.rays_ori.contiguous(),
                 gpu_batch.rays_dir.contiguous(),
-                gaussians.positions.contiguous(),
+                mog_positions.contiguous(),
                 gaussians.get_rotation().contiguous(),
                 gaussians.get_scale().contiguous(),
                 gaussians.get_density().contiguous(),

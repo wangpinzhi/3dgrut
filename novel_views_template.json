@@ -1,0 +1,37 @@
+{
+  "intrinsics": {
+    "camera_model": "opencv_fisheye",
+    "resolution": [1600, 1200],
+    "focal_length": [700.0, 700.0],
+    "principal_point": [800.0, 600.0],
+    "radial_coeffs": [0.01, -0.002, 0.0001, 0.0],
+    "max_angle": 1.0471975511965976
+  },
+  "views": [
+    {
+      "output": "view_000.png",
+      "camera_idx": 0,
+      "frame_idx": 0,
+      "c2w": [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0]
+      ]
+    },
+    {
+      "output": "view_001.png",
+      "camera_idx": 0,
+      "frame_idx": 1,
+      "c2w": [
+        [0.9998, 0.0, 0.02, 0.05],
+        [0.0, 1.0, 0.0, 0.0],
+        [-0.02, 0.0, 0.9998, 0.02],
+        [0.0, 0.0, 0.0, 1.0]
+      ],
+      "intrinsics": {
+        "max_angle": 1.67
+      }
+    }
+  ]
+}

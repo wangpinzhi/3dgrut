@@ -16,7 +16,7 @@
 import gzip
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import msgpack
 import numpy as np
@@ -44,6 +44,12 @@ from threedgrut.utils.misc import (
     to_torch,
 )
 from threedgrut.utils.render import RGB2SH
+from threedgrut.model.dynamic_actors import (
+    DynamicActors,
+    DynamicActorsConfig,
+    points_in_box,
+    transform_points_world_to_local,
+)
 
 
 class MixtureOfGaussians(torch.nn.Module, ExportableModel):
@@ -62,6 +68,37 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
 
     def get_positions(self) -> torch.Tensor:
         return self.positions
+
+    def get_positions_for_render(self, frame_time: Optional[float] = None) -> torch.Tensor:
+        """Return world-space Gaussian positions for rendering."""
+        if frame_time is None or self.dynamic_actors is None or self.gaussian_ids is None:
+            return self.positions
+        query_time = torch.tensor([frame_time], dtype=torch.float32, device=self.device)
+        return self._get_actor_adjusted_positions(self.positions, query_time)
+
+    def _get_actor_adjusted_positions(self, positions_local: torch.Tensor, query_times: torch.Tensor) -> torch.Tensor:
+        """Transform actor-local dynamic Gaussians to world frame at query_times."""
+        if self.dynamic_actors is None or self.gaussian_ids is None or self.dynamic_actors.n_actors == 0:
+            return positions_local
+
+        boxes2world, _ = self.dynamic_actors.get_boxes2world(query_times, flatten=False)
+        boxes2world = boxes2world.squeeze(0)  # [A,4,4]
+        n_actors = self.dynamic_actors.n_actors
+        dynamic_mask = self.gaussian_ids < n_actors
+        if not dynamic_mask.any():
+            return positions_local
+
+        actor_ids = self.gaussian_ids[dynamic_mask].long()
+        actor_pose = boxes2world[actor_ids]  # [N_dyn,4,4]
+
+        R = actor_pose[:, :3, :3]
+        t = actor_pose[:, :3, 3]
+        p_local = positions_local[dynamic_mask]
+        p_world = torch.einsum("nij,nj->ni", R, p_local) + t
+
+        out = positions_local.clone()
+        out[dynamic_mask] = p_world
+        return out
 
     def get_max_n_features(self) -> int:
         return self.max_n_features
@@ -116,6 +153,7 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
             "rotation": self.rotation,
             "scale": self.scale,
             "density": self.density,
+            "gaussian_ids": self.gaussian_ids,
             "background": self.background.state_dict(),
             # Add other attributes that we need at restore
             "n_active_features": self.n_active_features,
@@ -134,6 +172,8 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         if self.feature_type == "sh":
             model_params["features_albedo"] = self.features_albedo
             model_params["features_specular"] = self.features_specular
+        if self.dynamic_actors is not None:
+            model_params["dynamic_actors"] = self.dynamic_actors.state_dict()
 
         return model_params
 
@@ -179,6 +219,10 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         self.rotation_activation = get_activation_function("normalize")  # The default value of the dim parameter is 1
 
         self.background = background.make(self.conf.model.background.name, self.conf.model.background)
+        # Optional dynamic actors module (autonomous driving scenes).
+        self.dynamic_actors: Optional[DynamicActors] = None
+        # Gaussian ownership: [0..n_actors-1] dynamic actors, n_actors means static background.
+        self.gaussian_ids: Optional[torch.Tensor] = None
 
         # Check if we would like to do progressive training
         self.feature_type = self.conf.model.progressive_training.feature_type
@@ -499,6 +543,8 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         self.n_active_features = checkpoint["n_active_features"]
         self.max_n_features = checkpoint["max_n_features"]
         self.scene_extent = checkpoint["scene_extent"]
+        if checkpoint.get("gaussian_ids", None) is not None:
+            self._set_gaussian_ids_buffer(checkpoint["gaussian_ids"])
 
         if self.progressive_training:
             self.feature_dim_increase_interval = checkpoint["feature_dim_increase_interval"]
@@ -560,7 +606,6 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         self.features_specular = torch.nn.Parameter(features_specular.to(dtype=dtype, device=self.device))
 
         self.set_optimizable_parameters()
-        self.setup_optimizer()
         self.validate_fields()
 
     def setup_optimizer(self, state_dict=None):
@@ -620,7 +665,168 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
                 if lr is not None:
                     param_group["lr"] = lr
 
+    def set_dynamic_actors(self, trajectories: list[dict[str, Any]]) -> None:
+        """Attach dynamic actor trajectories to this model."""
+        if len(trajectories) == 0:
+            self.dynamic_actors = None
+            self.gaussian_ids = None
+            return
+        cfg = DynamicActorsConfig()
+        self.dynamic_actors = DynamicActors(cfg, trajectories).to(self.device)
+        self._ensure_gaussian_ids()
+
+    def _set_gaussian_ids_buffer(self, values: torch.Tensor) -> None:
+        values = values.to(device=self.device, dtype=torch.long)
+        if hasattr(self, "gaussian_ids"):
+            if "gaussian_ids" in self._buffers:
+                del self._buffers["gaussian_ids"]
+            else:
+                delattr(self, "gaussian_ids")
+        self.register_buffer("gaussian_ids", values)
+
+    def _ensure_gaussian_ids(self) -> None:
+        """Ensure gaussian_ids exists and matches current number of gaussians."""
+        if self.dynamic_actors is None:
+            return
+        n_gaussians = self.num_gaussians
+        static_id = self.dynamic_actors.n_actors
+        if self.gaussian_ids is None:
+            self._set_gaussian_ids_buffer(torch.full((n_gaussians,), static_id, device=self.device))
+            return
+        if self.gaussian_ids.shape[0] != n_gaussians:
+            ids = torch.full((n_gaussians,), static_id, device=self.device, dtype=torch.long)
+            keep = min(self.gaussian_ids.shape[0], n_gaussians)
+            ids[:keep] = self.gaussian_ids[:keep]
+            self._set_gaussian_ids_buffer(ids)
+
+    @torch.no_grad()
+    def split_seed_points(
+        self,
+        points: torch.Tensor,
+        colors: torch.Tensor,
+        times: torch.Tensor,
+        min_points_per_actor: int = 0,
+        max_points_per_group: int = 0,
+        max_static_points: int = 0,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Split seed points into static world points and dynamic actor-local points."""
+        if self.dynamic_actors is None or self.dynamic_actors.n_actors == 0:
+            return torch.cat([points, colors.float()], dim=-1), []
+
+        n_actors = self.dynamic_actors.n_actors
+        actor_sizes = self.dynamic_actors.actor_sizes + self.dynamic_actors.actor_padding
+        dynamic_groups: list[list[torch.Tensor]] = [[] for _ in range(n_actors)]
+        static_groups: list[torch.Tensor] = []
+
+        for t in times.unique():
+            mask_t = times == t
+            pts_t = points[mask_t]
+            col_t = colors[mask_t].float()
+            static_mask = torch.ones((pts_t.shape[0],), dtype=torch.bool, device=pts_t.device)
+            boxes, exists = self.dynamic_actors.get_boxes2world(torch.tensor([float(t.item())], device=pts_t.device))
+            boxes = boxes.squeeze(0)
+            exists = exists.squeeze(0)
+
+            for a in range(n_actors):
+                if not bool(exists[a]):
+                    continue
+                in_box = points_in_box(pts_t, boxes[a], actor_sizes[a])
+                if in_box.any():
+                    local_pts = transform_points_world_to_local(pts_t[in_box], boxes[a])
+                    dynamic_groups[a].append(torch.cat([local_pts, col_t[in_box]], dim=-1))
+                    static_mask = static_mask & (~in_box)
+
+            static_groups.append(torch.cat([pts_t[static_mask], col_t[static_mask]], dim=-1))
+
+        static_points = torch.cat(static_groups) if len(static_groups) > 0 else torch.empty((0, 6), device=points.device)
+        if max_static_points > 0 and static_points.shape[0] > max_static_points:
+            idx = torch.randperm(static_points.shape[0], device=static_points.device)[:max_static_points]
+            static_points = static_points[idx]
+        dynamic_points: list[torch.Tensor] = []
+        for a in range(n_actors):
+            if len(dynamic_groups[a]) == 0 and min_points_per_actor > 0:
+                rnd_pos = (torch.rand((min_points_per_actor, 3), device=points.device) - 0.5) * self.dynamic_actors.actor_sizes[a]
+                rnd_col = torch.rand((min_points_per_actor, 3), device=points.device) * 255.0
+                grp = torch.cat([rnd_pos, rnd_col], dim=-1)
+            elif len(dynamic_groups[a]) == 0:
+                grp = torch.empty((0, 6), device=points.device)
+            else:
+                grp = torch.cat(dynamic_groups[a], dim=0)
+            if max_points_per_group > 0 and grp.shape[0] > max_points_per_group:
+                idx = torch.randperm(grp.shape[0], device=grp.device)[:max_points_per_group]
+                grp = grp[idx]
+            dynamic_points.append(grp)
+        return static_points, dynamic_points
+
+    def init_from_seed_points_with_split(
+        self,
+        points_world: torch.Tensor,
+        colors: torch.Tensor,
+        times: torch.Tensor,
+        observer_pts: torch.Tensor,
+        min_points_per_actor: int = 200,
+        max_points_per_group: int = 100_000,
+        max_static_points: int = 2_000_000,
+    ) -> None:
+        """Initialize from lidar seed points, splitting static/dynamic using trajectories."""
+        if self.dynamic_actors is None or self.dynamic_actors.n_actors == 0:
+            self.default_initialize_from_points(points_world, observer_pts, colors=colors, use_observer_pts=True)
+            return
+
+        static_points, dynamic_points = self.split_seed_points(
+            points_world,
+            colors,
+            times,
+            min_points_per_actor=min_points_per_actor,
+            max_points_per_group=max_points_per_group,
+            max_static_points=max_static_points,
+        )
+
+        all_positions: list[torch.Tensor] = []
+        all_colors: list[torch.Tensor] = []
+        all_ids: list[torch.Tensor] = []
+        static_id = self.dynamic_actors.n_actors
+
+        if static_points.shape[0] > 0:
+            all_positions.append(static_points[:, :3])
+            all_colors.append(static_points[:, 3:6].clamp(0, 255).to(torch.uint8))
+            all_ids.append(torch.full((static_points.shape[0],), static_id, device=self.device, dtype=torch.long))
+
+        for actor_idx, group in enumerate(dynamic_points):
+            if group.shape[0] == 0:
+                continue
+            all_positions.append(group[:, :3])
+            all_colors.append(group[:, 3:6].clamp(0, 255).to(torch.uint8))
+            all_ids.append(torch.full((group.shape[0],), actor_idx, device=self.device, dtype=torch.long))
+
+        if len(all_positions) == 0:
+            logger.warning("No seed points after split; fallback to default init.")
+            self.default_initialize_from_points(points_world, observer_pts, colors=colors, use_observer_pts=True)
+            return
+
+        init_points = torch.cat(all_positions, dim=0)
+        init_colors = torch.cat(all_colors, dim=0)
+        gaussian_ids = torch.cat(all_ids, dim=0)
+
+        self.default_initialize_from_points(init_points, observer_pts, colors=init_colors, use_observer_pts=True)
+        self._set_gaussian_ids_buffer(gaussian_ids)
+
+        n_dynamic = int((gaussian_ids < static_id).sum().item())
+        n_static = int((gaussian_ids == static_id).sum().item())
+        logger.info(f"Seed split init done. static={n_static}, dynamic={n_dynamic}, actors={self.dynamic_actors.n_actors}")
+
+    def prune_gaussian_ids(self, valid_mask: torch.Tensor) -> None:
+        if self.gaussian_ids is not None:
+            self._set_gaussian_ids_buffer(self.gaussian_ids[valid_mask])
+
+    def sync_gaussian_ids_after_densification(self) -> None:
+        """Extend gaussian_ids when new Gaussians are appended by strategies."""
+        if self.dynamic_actors is None:
+            return
+        self._ensure_gaussian_ids()
+
     def set_optimizable_parameters(self):
+        self._ensure_gaussian_ids()
         if not self.conf.model.optimize_density:
             self.density.requires_grad = False
         if not self.conf.model.optimize_features_albedo:
@@ -668,7 +874,10 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         Returns:
             A dictionary containing the output of the model
         """
-        return self.renderer.render(self, batch, train, frame_id)
+        positions_override = None
+        if batch.frame_time is not None:
+            positions_override = self.get_positions_for_render(batch.frame_time)
+        return self.renderer.render(self, batch, train, frame_id, positions_override=positions_override)
 
     def trace(self, rays_o, rays_d, T_to_world=None):
         """Traces the model with the given rays. This method is a convenience method for ray-traced inference mode.

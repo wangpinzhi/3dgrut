@@ -19,6 +19,7 @@ from typing import Optional
 
 from .dataset_colmap import ColmapDataset
 from .dataset_nerf import NeRFDataset
+from .dataset_pandaset import PandasetDataset
 from .dataset_scannetpp import ScannetppDataset
 from .utils import read_colmap_extrinsics_binary, read_colmap_extrinsics_text
 
@@ -65,6 +66,8 @@ def _load_colmap_exif_exposures(
 def make(name: str, config, ray_jitter):
     match name:
         case "nerf":
+            from .dataset_nerf import NeRFDataset
+
             train_dataset = NeRFDataset(
                 config.path,
                 split="train",
@@ -77,6 +80,8 @@ def make(name: str, config, ray_jitter):
                 bg_color=config.model.background.color,
             )
         case "colmap":
+            from .dataset_colmap import ColmapDataset
+
             # Load EXIF exposure data if enabled (shared between train and val)
             if config.dataset.get("load_exif", True):
                 exif_exposures = _load_colmap_exif_exposures(
@@ -102,6 +107,8 @@ def make(name: str, config, ray_jitter):
                 exif_exposures=exif_exposures,
             )
         case "scannetpp":
+            from .dataset_scannetpp import ScannetppDataset
+
             train_dataset = ScannetppDataset(
                 config.path,
                 split="train",
@@ -115,9 +122,32 @@ def make(name: str, config, ray_jitter):
                 downsample_factor=config.dataset.downsample_factor,
                 test_split_interval=config.dataset.test_split_interval,
             )
+        case "pandaset":
+            from .dataset_pandaset import PandasetDataset
+
+            load_cuboids = config.dataset.get("load_cuboids", True)
+            train_dataset = PandasetDataset(
+                config.path,
+                split="train",
+                test_split_interval=config.dataset.test_split_interval,
+                sequence=config.dataset.sequence,
+                cameras=tuple(config.dataset.cameras),
+                ray_jitter=ray_jitter,
+                load_cuboids=load_cuboids,
+                downsample_factor=config.dataset.get("downsample_factor", 1),
+            )
+            val_dataset = PandasetDataset(
+                config.path,
+                split="val",
+                test_split_interval=config.dataset.test_split_interval,
+                sequence=config.dataset.sequence,
+                cameras=tuple(config.dataset.cameras),
+                load_cuboids=load_cuboids,
+                downsample_factor=config.dataset.get("downsample_factor", 1),
+            )
         case _:
             raise ValueError(
-                f'Unsupported dataset type: {config.dataset.type}. Choose between: ["colmap", "nerf", "scannetpp"].'
+                f'Unsupported dataset type: {config.dataset.type}. Choose between: ["colmap", "nerf", "scannetpp", "pandaset"].'
             )
 
     return train_dataset, val_dataset
@@ -126,12 +156,16 @@ def make(name: str, config, ray_jitter):
 def make_test(name: str, config):
     match name:
         case "nerf":
+            from .dataset_nerf import NeRFDataset
+
             dataset = NeRFDataset(
                 config.path,
                 split="test",
                 bg_color=config.model.background.color,
             )
         case "colmap":
+            from .dataset_colmap import ColmapDataset
+
             # Load EXIF exposure data if enabled
             if config.dataset.get("load_exif", True):
                 exif_exposures = _load_colmap_exif_exposures(
@@ -149,14 +183,28 @@ def make_test(name: str, config):
                 exif_exposures=exif_exposures,
             )
         case "scannetpp":
+            from .dataset_scannetpp import ScannetppDataset
+
             dataset = ScannetppDataset(
                 config.path,
                 split="val",
                 downsample_factor=config.dataset.downsample_factor,
                 test_split_interval=config.dataset.test_split_interval,
             )
+        case "pandaset":
+            from .dataset_pandaset import PandasetDataset
+
+            dataset = PandasetDataset(
+                config.path,
+                split="val",
+                test_split_interval=config.dataset.test_split_interval,
+                sequence=config.dataset.sequence,
+                cameras=tuple(config.dataset.cameras),
+                load_cuboids=config.dataset.get("load_cuboids", True),
+                downsample_factor=config.dataset.get("downsample_factor", 1),
+            )
         case _:
             raise ValueError(
-                f'Unsupported dataset type: {config.dataset.type}. Choose between: ["colmap", "nerf", "scannetpp"].'
+                f'Unsupported dataset type: {config.dataset.type}. Choose between: ["colmap", "nerf", "scannetpp", "pandaset"].'
             )
     return dataset

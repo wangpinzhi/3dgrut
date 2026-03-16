@@ -39,6 +39,43 @@ class GSStrategy(BaseStrategy):
         self.densify_grad_norm_accum = torch.empty([0, 1])
         self.densify_grad_norm_denom = torch.empty([0, 1])
 
+    @torch.no_grad()
+    def _apply_actor_aware_prune(self, prune_mask: torch.Tensor) -> torch.Tensor:
+        """Apply actor-aware keep-mask constraint in actor local frame.
+
+        Keeps at least one gaussian per actor to avoid collapsing an actor entirely.
+        """
+        if self.model.dynamic_actors is None or self.model.gaussian_ids is None:
+            return prune_mask
+
+        ids = self.model.gaussian_ids
+        n_actors = self.model.dynamic_actors.n_actors
+        if n_actors == 0:
+            return prune_mask
+
+        actor_bounds = self.model.dynamic_actors.actor_bounds().to(self.model.device)  # [A,3] half extents
+        positions = self.model.positions
+        # NOTE: GS strategy uses keep-mask semantics (True = keep).
+        out_mask = prune_mask.clone()
+
+        for actor_i in range(n_actors):
+            actor_idx = torch.where(ids == actor_i)[0]
+            if actor_idx.numel() == 0:
+                continue
+
+            p = positions[actor_idx]  # local frame
+            b = actor_bounds[actor_i]
+            outside = ((p < -b) | (p > b)).any(dim=1)
+            out_mask[actor_idx[outside]] = False
+
+            # Never prune all gaussians of one actor.
+            if (~out_mask[actor_idx]).all():
+                keep_n = max(1, actor_idx.numel() // 2)
+                rand = torch.randperm(actor_idx.numel(), device=actor_idx.device)[:keep_n]
+                out_mask[actor_idx[rand]] = True
+
+        return out_mask
+
     def get_strategy_parameters(self) -> dict:
         params = {}
 
@@ -196,6 +233,7 @@ class GSStrategy(BaseStrategy):
             return torch.cat([v[~mask], v_split])
 
         self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.sync_gaussian_ids_after_densification()
         self.reset_densification_buffers()
 
     @torch.cuda.nvtx.range("clone_gaussians")
@@ -223,11 +261,13 @@ class GSStrategy(BaseStrategy):
             return torch.cat([v, torch.zeros((int(mask.sum()), *v.shape[1:]), device=v.device)])
 
         self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.sync_gaussian_ids_after_densification()
         self.reset_densification_buffers()
 
     def prune_gaussians_weight(self):
         # Prune the Gaussians based on their weight
         mask = self.model.rolling_weight_contrib[:, 0] >= self.conf.strategy.prune_weight.weight_threshold
+        mask = self._apply_actor_aware_prune(mask)
         if self.conf.strategy.print_stats:
             n_before = mask.shape[0]
             n_prune = n_before - mask.sum()
@@ -240,6 +280,7 @@ class GSStrategy(BaseStrategy):
             return v[mask]
 
         self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.prune_gaussian_ids(mask)
         self.prune_densification_buffers(mask)
 
     def prune_gaussians_scale(self, dataset):
@@ -248,8 +289,9 @@ class GSStrategy(BaseStrategy):
         cam_dists = similarities.min(dim=1)[0].clamp(min=1e-8)
         ratio = self.model.get_scale().min(dim=1)[0] / cam_dists * dataset.intrinsic[0].max()
 
-        # Prune the Gaussians based on their weight
+        # Prune the Gaussians based on their scale ratio and actor bounds.
         mask = ratio >= self.conf.strategy.prune_scale.threshold
+        mask = self._apply_actor_aware_prune(mask)
         if self.conf.strategy.print_stats:
             n_before = mask.shape[0]
             n_prune = n_before - mask.sum()
@@ -262,11 +304,13 @@ class GSStrategy(BaseStrategy):
             return v[mask]
 
         self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.prune_gaussian_ids(mask)
         self.prune_densification_buffers(mask)
 
     def prune_gaussians_opacity(self):
-        # Prune the Gaussians based on their opacity
+        # Prune the Gaussians based on opacity and actor bounds.
         mask = self.model.get_density().squeeze() >= self.prune_density_threshold
+        mask = self._apply_actor_aware_prune(mask)
 
         if self.conf.strategy.print_stats:
             n_before = mask.shape[0]
@@ -280,6 +324,7 @@ class GSStrategy(BaseStrategy):
             return v[mask]
 
         self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.prune_gaussian_ids(mask)
         self.prune_densification_buffers(mask)
 
     def reset_densification_buffers(self) -> None:

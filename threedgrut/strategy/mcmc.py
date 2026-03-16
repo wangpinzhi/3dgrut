@@ -104,7 +104,60 @@ class MCMCStrategy(BaseStrategy):
         ):
             self.perturb_gaussians()
 
+        # Actor-aware pruning in local actor frame (SplatAD-like periodic refine).
+        actor_prune_conf = self.conf.strategy.get("actor_aware_prune", None)
+        if actor_prune_conf is not None and actor_prune_conf.get("enabled", True):
+            if check_step_condition(
+                step,
+                actor_prune_conf.start_iteration,
+                actor_prune_conf.end_iteration,
+                actor_prune_conf.frequency,
+            ):
+                self.actor_aware_prune()
+
         return True
+
+    @torch.no_grad()
+    def actor_aware_prune(self) -> None:
+        if self.model.dynamic_actors is None or self.model.gaussian_ids is None:
+            return
+        n_actors = self.model.dynamic_actors.n_actors
+        if n_actors == 0:
+            return
+
+        ids = self.model.gaussian_ids
+        pos = self.model.positions
+        bounds = self.model.dynamic_actors.actor_bounds().to(self.model.device)
+        keep_mask = torch.ones((self.model.num_gaussians,), dtype=torch.bool, device=self.model.device)
+
+        for actor_i in range(n_actors):
+            actor_idx = torch.where(ids == actor_i)[0]
+            if actor_idx.numel() == 0:
+                continue
+            p = pos[actor_idx]
+            b = bounds[actor_i]
+            outside = ((p < -b) | (p > b)).any(dim=1)
+            keep_mask[actor_idx[outside]] = False
+
+            # Keep at least one gaussian for this actor.
+            actor_keep = keep_mask[actor_idx]
+            if (~actor_keep).all():
+                keep_mask[actor_idx[torch.randint(0, actor_idx.numel(), (1,), device=actor_idx.device)]] = True
+
+        n_pruned = int((~keep_mask).sum().item())
+        if n_pruned == 0:
+            return
+
+        def update_param_fn(name: str, param: torch.Tensor) -> torch.Tensor:
+            return torch.nn.Parameter(param[keep_mask], requires_grad=param.requires_grad)
+
+        def update_optimizer_fn(key: str, v: torch.Tensor) -> torch.Tensor:
+            return v[keep_mask]
+
+        self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+        self.model.prune_gaussian_ids(keep_mask)
+        if self.conf.strategy.print_stats:
+            logger.info(f"Actor-aware pruned {n_pruned} gaussians")
 
     @torch.no_grad()
     def relocate_gaussians(self) -> None:
@@ -131,6 +184,10 @@ class MCMCStrategy(BaseStrategy):
                 return v
 
             self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+            if self.model.gaussian_ids is not None:
+                ids = self.model.gaussian_ids.clone()
+                ids[dead_idxs] = ids[sampled_idxs]
+                self.model._set_gaussian_ids_buffer(ids)
 
         if self.conf.strategy.print_stats:
             logger.info(f"Relocated {n_dead_gaussians} ({n_dead_gaussians / len(densities) * 100:.2f}%) gaussians")
@@ -158,6 +215,12 @@ class MCMCStrategy(BaseStrategy):
                 return torch.cat([v, v_new])
 
             self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+            # New gaussians are copies of sampled ones; inherit actor ids (sync uses static_id by default)
+            if self.model.gaussian_ids is not None:
+                ids = self.model.gaussian_ids
+                new_ids = ids[sampled_idxs].clone()
+                self.model._set_gaussian_ids_buffer(torch.cat([ids, new_ids]))
+            self.model.sync_gaussian_ids_after_densification()
 
         if self.conf.strategy.print_stats:
             logger.info(

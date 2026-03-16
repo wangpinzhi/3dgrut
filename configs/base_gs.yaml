@@ -9,6 +9,8 @@ experiment_name: ""
 resume: ""
 out_dir: "./runs"
 n_iterations: 30000
+num_downscales: 0            # progressive resolution: start at 1/2^d, 0 = disabled
+resolution_schedule: 3000    # double resolution every N steps
 with_gui: false
 with_viser_gui: false
 gui_update_from_device: true

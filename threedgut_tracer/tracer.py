@@ -298,11 +298,12 @@ class Tracer:
     def build_acc(self, gaussians, rebuild=True):
         pass  # no-op for 3DGUT
 
-    def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0):
+    def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0, positions_override=None):
         rays_o = gpu_batch.rays_ori
         rays_d = gpu_batch.rays_dir
 
         sensor, poses = Tracer.__create_camera_parameters(gpu_batch)
+        mog_positions = positions_override if positions_override is not None else gaussians.positions
 
         num_gaussians = gaussians.num_gaussians
         with torch.cuda.nvtx.range(f"model.forward({num_gaussians} gaussians)"):
@@ -317,7 +318,7 @@ class Tracer:
                 gaussians.n_active_features,
                 rays_o.contiguous(),
                 rays_d.contiguous(),
-                gaussians.positions.contiguous(),
+                mog_positions.contiguous(),
                 gaussians.get_rotation().contiguous(),
                 gaussians.get_scale().contiguous(),
                 gaussians.get_density().contiguous(),

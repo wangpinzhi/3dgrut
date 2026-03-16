@@ -30,7 +30,7 @@ from torchmetrics.image import StructuralSimilarityIndexMeasure
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 import threedgrut.datasets as datasets
-from threedgrut.datasets.protocols import BoundedMultiViewDataset
+from threedgrut.datasets.protocols import Batch, BoundedMultiViewDataset
 from threedgrut.datasets.utils import DEFAULT_DEVICE, MultiEpochsDataLoader
 from threedgrut.export.ingp_exporter import INGPExporter
 from threedgrut.export.ply_exporter import PLYExporter
@@ -230,6 +230,13 @@ class Trainer3DGRUT:
         4. Initialize the densification buffers in the densificaiton strategy
         """
 
+        # Dynamic actors setup (optional; enabled for datasets exposing trajectories, e.g. PandaSet)
+        get_trajectories = getattr(train_dataset, "get_trajectories", None)
+        trajectories = get_trajectories() if callable(get_trajectories) else []
+        if trajectories:
+            model.set_dynamic_actors(trajectories)
+            logger.info(f"🎬 Loaded dynamic actors: {len(trajectories)} trajectories")
+
         # Initialize
         if conf.resume:  # Load a checkpoint
             logger.info(f"🤸 Loading a pretrained checkpoint from {conf.resume}!")
@@ -301,9 +308,41 @@ class Trainer3DGRUT:
                 case "checkpoint":
                     checkpoint = torch.load(conf.initialization.path, weights_only=False)
                     model.init_from_checkpoint(checkpoint, setup_optimizer=False)
+                case "pandaset":
+                    observer_points = torch.tensor(
+                        train_dataset.get_observer_points(), dtype=torch.float32, device=self.device
+                    )
+                    get_seed_fn = getattr(train_dataset, "get_seed_points_from_lidar", None)
+                    seed = get_seed_fn() if callable(get_seed_fn) else None
+                    if seed is None:
+                        logger.warning("No lidar seed points found; fallback to random initialization.")
+                        model.init_from_random_point_cloud(
+                            num_gaussians=conf.initialization.get("num_gaussians", 100_000),
+                            xyz_max=conf.initialization.get("xyz_max", 1.5),
+                            xyz_min=conf.initialization.get("xyz_min", -1.5),
+                        )
+                    else:
+                        seed_points, seed_colors, seed_times = seed
+                        if model.dynamic_actors is not None and model.dynamic_actors.n_actors > 0:
+                            model.init_from_seed_points_with_split(
+                                seed_points.to(self.device),
+                                seed_colors.to(self.device),
+                                seed_times.to(self.device),
+                                observer_points,
+                                min_points_per_actor=conf.initialization.get("min_points_per_actor", 200),
+                                max_points_per_group=conf.initialization.get("max_points_per_group", 100_000),
+                                max_static_points=conf.initialization.get("max_static_points", 2_000_000),
+                            )
+                        else:
+                            model.default_initialize_from_points(
+                                seed_points.to(self.device),
+                                observer_points,
+                                colors=seed_colors.to(self.device),
+                                use_observer_pts=True,
+                            )
                 case _:
                     raise ValueError(
-                        f"unrecognized initialization.method {conf.initialization.method}, choose from [colmap, point_cloud, random, checkpoint]"
+                        f"unrecognized initialization.method {conf.initialization.method}, choose from [colmap, point_cloud, random, checkpoint, pandaset]"
                     )
 
             self.strategy.init_densification_buffer()
@@ -840,6 +879,70 @@ class Trainer3DGRUT:
                 while not gui.viz_do_train:
                     time.sleep(0.0001)
 
+    # ---- Progressive Resolution Schedule (SplatAD-style) -----------------
+
+    def _get_downscale_factor(self, step: int) -> int:
+        num_ds = self.conf.get("num_downscales", 0)
+        if num_ds <= 0:
+            return 1
+        sched = self.conf.get("resolution_schedule", 3000)
+        return 2 ** max(num_ds - step // sched, 0)
+
+    @staticmethod
+    def _downscale_batch(batch: Batch, factor: int) -> Batch:
+        """Return a lower-resolution copy of *batch* by striding rays & resizing GT."""
+        if factor <= 1:
+            return batch
+
+        rays_ori = batch.rays_ori[:, ::factor, ::factor, :]
+        rays_dir = batch.rays_dir[:, ::factor, ::factor, :]
+
+        rgb_gt = None
+        if batch.rgb_gt is not None:
+            gt = batch.rgb_gt.permute(0, 3, 1, 2)  # [B,C,H,W]
+            gt = torch.nn.functional.interpolate(gt, scale_factor=1.0 / factor, mode="area")
+            rgb_gt = gt.permute(0, 2, 3, 1)
+
+        mask = None
+        if batch.mask is not None:
+            m = batch.mask.permute(0, 3, 1, 2).float()
+            m = torch.nn.functional.interpolate(m, scale_factor=1.0 / factor, mode="nearest")
+            mask = m.permute(0, 2, 3, 1)
+
+        pixel_coords = None
+        if batch.pixel_coords is not None:
+            pixel_coords = batch.pixel_coords[:, ::factor, ::factor, :] / factor
+
+        intr = batch.intrinsics
+        if intr is not None:
+            intr = [v / factor for v in intr]
+
+        intr_ocv = batch.intrinsics_OpenCVPinholeCameraModelParameters
+        if intr_ocv is not None:
+            intr_ocv = dict(intr_ocv)
+            res = np.asarray(intr_ocv["resolution"])
+            intr_ocv["resolution"] = (res.astype(float) / factor).astype(res.dtype)
+            fl = np.asarray(intr_ocv["focal_length"], dtype=np.float32)
+            intr_ocv["focal_length"] = fl / factor
+            pp = np.asarray(intr_ocv["principal_point"], dtype=np.float32)
+            intr_ocv["principal_point"] = pp / factor
+
+        return Batch(
+            rays_ori=rays_ori,
+            rays_dir=rays_dir,
+            T_to_world=batch.T_to_world,
+            rgb_gt=rgb_gt,
+            mask=mask,
+            intrinsics=intr,
+            intrinsics_OpenCVPinholeCameraModelParameters=intr_ocv,
+            intrinsics_OpenCVFisheyeCameraModelParameters=batch.intrinsics_OpenCVFisheyeCameraModelParameters,
+            camera_idx=batch.camera_idx,
+            frame_idx=batch.frame_idx,
+            frame_time=batch.frame_time,
+            pixel_coords=pixel_coords,
+            exposure=batch.exposure,
+        )
+
     @torch.cuda.nvtx.range(f"run_train_pass")
     def run_train_pass(self, conf: DictConfig):
         """Runs a single train epoch over the dataset."""
@@ -865,6 +968,12 @@ class Trainer3DGRUT:
 
             # Access the GPU-cache batch data
             gpu_batch = self.train_dataset.get_gpu_batch_with_intrinsics(batch)
+
+            # Progressive resolution schedule (SplatAD-style):
+            # early steps train at lower resolution for speed.
+            ds = self._get_downscale_factor(global_step)
+            if ds > 1:
+                gpu_batch = self._downscale_batch(gpu_batch, ds)
 
             # Perform validation if required
             is_time_to_validate = (global_step > 0 or conf.validate_first) and (global_step % self.val_frequency == 0)

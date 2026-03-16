@@ -33,6 +33,8 @@ class Batch:
     # Camera/frame indices for post-processing
     camera_idx: int = -1  # 0-based camera index
     frame_idx: int = -1  # 0-based frame index (global across split)
+    # Optional timestamp for dynamic datasets (e.g. PandaSet)
+    frame_time: Optional[float] = None
     # Pixel coordinates for post-processing
     pixel_coords: Optional[torch.Tensor] = None  # [B, H, W, 2] (x, y) with +0.5 center offset
     # Exposure prior from EXIF metadata (mean-normalized log2 exposure [1], None if unavailable)

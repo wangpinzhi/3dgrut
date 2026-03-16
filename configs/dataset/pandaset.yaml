@@ -1,0 +1,6 @@
+type: pandaset
+sequence: "001"
+cameras: [front, front_left, front_right, back, left, right]
+downsample_factor: 1
+test_split_interval: 8
+load_cuboids: true
