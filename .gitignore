@@ -17,6 +17,7 @@ utils/ngc/grid_search_configs
 
 imgui.ini
 data
+!nerfstudio/data
 
 thirdparty/simple-knn/build
 thirdparty/simple-knn/dist
