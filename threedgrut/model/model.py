@@ -16,7 +16,7 @@
 import gzip
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import msgpack
 import numpy as np
@@ -44,12 +44,12 @@ from threedgrut.utils.misc import (
     to_torch,
 )
 from threedgrut.utils.render import RGB2SH
-from threedgrut.model.dynamic_actors import (
-    DynamicActors,
-    DynamicActorsConfig,
-    points_in_box,
-    transform_points_world_to_local,
-)
+
+from nerfstudio.model_components.dynamic_actors import DynamicActors, DynamicActorsConfig
+from nerfstudio.utils.poses import inverse as pose_inverse
+from nerfstudio.data.utils.data_utils import points_in_box
+from nerfstudio.cameras.lidars import transform_points
+from nerfstudio.data.scene_box import SceneBox
 
 
 class MixtureOfGaussians(torch.nn.Module, ExportableModel):
@@ -219,8 +219,7 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         self.rotation_activation = get_activation_function("normalize")  # The default value of the dim parameter is 1
 
         self.background = background.make(self.conf.model.background.name, self.conf.model.background)
-        # Optional dynamic actors module (autonomous driving scenes).
-        self.dynamic_actors: Optional[DynamicActors] = None
+
         # Gaussian ownership: [0..n_actors-1] dynamic actors, n_actors means static background.
         self.gaussian_ids: Optional[torch.Tensor] = None
 
@@ -665,16 +664,6 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
                 if lr is not None:
                     param_group["lr"] = lr
 
-    def set_dynamic_actors(self, trajectories: list[dict[str, Any]]) -> None:
-        """Attach dynamic actor trajectories to this model."""
-        if len(trajectories) == 0:
-            self.dynamic_actors = None
-            self.gaussian_ids = None
-            return
-        cfg = DynamicActorsConfig()
-        self.dynamic_actors = DynamicActors(cfg, trajectories).to(self.device)
-        self._ensure_gaussian_ids()
-
     def _set_gaussian_ids_buffer(self, values: torch.Tensor) -> None:
         values = values.to(device=self.device, dtype=torch.long)
         if hasattr(self, "gaussian_ids"):
@@ -684,78 +673,83 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
                 delattr(self, "gaussian_ids")
         self.register_buffer("gaussian_ids", values)
 
-    def _ensure_gaussian_ids(self) -> None:
-        """Ensure gaussian_ids exists and matches current number of gaussians."""
-        if self.dynamic_actors is None:
-            return
-        n_gaussians = self.num_gaussians
-        static_id = self.dynamic_actors.n_actors
-        if self.gaussian_ids is None:
-            self._set_gaussian_ids_buffer(torch.full((n_gaussians,), static_id, device=self.device))
-            return
-        if self.gaussian_ids.shape[0] != n_gaussians:
-            ids = torch.full((n_gaussians,), static_id, device=self.device, dtype=torch.long)
-            keep = min(self.gaussian_ids.shape[0], n_gaussians)
-            ids[:keep] = self.gaussian_ids[:keep]
-            self._set_gaussian_ids_buffer(ids)
+    def prune_seed_points(self, seed_points: torch.Tensor, is_dynamic: bool = False):
+        """Prune the seed points to the maximum number of seed points allowed.
+
+        seed_points - Seed points tensor of shape (N, 6).
+
+        Returns:
+            Pruned seed points tensor.
+        """
+        max_num_seed_points: int = 2_000_000
+        if seed_points is None or seed_points.shape[0] == 0:
+            return seed_points
+
+        if max_num_seed_points > 0 and seed_points.shape[0] > max_num_seed_points:
+            n_seed_points = seed_points.shape[0]
+            perm_idx = torch.randperm(n_seed_points)
+            seed_points = seed_points[perm_idx][: max_num_seed_points]
+        return seed_points
+
 
     @torch.no_grad()
-    def split_seed_points(
-        self,
-        points: torch.Tensor,
-        colors: torch.Tensor,
-        times: torch.Tensor,
-        min_points_per_actor: int = 0,
-        max_points_per_group: int = 0,
-        max_static_points: int = 0,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Split seed points into static world points and dynamic actor-local points."""
-        if self.dynamic_actors is None or self.dynamic_actors.n_actors == 0:
-            return torch.cat([points, colors.float()], dim=-1), []
+    def split_seed_points(self, seed_points: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]):
+        """Split the seed points into static and dynamic points using the dynamic actors information.
 
-        n_actors = self.dynamic_actors.n_actors
-        actor_sizes = self.dynamic_actors.actor_sizes + self.dynamic_actors.actor_padding
-        dynamic_groups: list[list[torch.Tensor]] = [[] for _ in range(n_actors)]
-        static_groups: list[torch.Tensor] = []
+        seed_points - Tuple of (points, colors, times)
 
-        for t in times.unique():
-            mask_t = times == t
-            pts_t = points[mask_t]
-            col_t = colors[mask_t].float()
-            static_mask = torch.ones((pts_t.shape[0],), dtype=torch.bool, device=pts_t.device)
-            boxes, exists = self.dynamic_actors.get_boxes2world(torch.tensor([float(t.item())], device=pts_t.device))
-            boxes = boxes.squeeze(0)
-            exists = exists.squeeze(0)
+        Returns:
+            Tuple of (static_points, dynamic_points). Points have shape (N, 6) where N is the number of points and the
+            columns are x, y, z, r, g, b. Dynamic points is a list of tensors, one for each actor.
+        """
+        min_points_per_actor: int = 500
+        num_actors = self.dynamic_actors.n_actors
+        static_points = []
+        dynamic_points = [[] for _ in range(num_actors)]
+        unique_seed_point_times = seed_points[2].unique()
+        # begin by adding a few random points to all actors
+        for actor_idx in range(num_actors):
+            n_points: int = min_points_per_actor
+            random_points = (
+                torch.rand((n_points, 3), device=seed_points[0].device) - 0.5
+            ) * self.dynamic_actors.actor_sizes[actor_idx]
+            random_colors = torch.rand((n_points, 3), device=seed_points[0].device) * 255
+            dynamic_points[actor_idx].append(torch.cat([random_points, random_colors], dim=-1))
+        for current_time in unique_seed_point_times:
+            points = seed_points[0][seed_points[2] == current_time]
+            colors = seed_points[1][seed_points[2] == current_time]
+            static_mask = torch.ones(points.shape[0], dtype=torch.bool)
+            boxes2world, exists_at_time = self.dynamic_actors.get_boxes2world(current_time.unsqueeze(-1), flatten=False)
+            boxes2world = boxes2world.squeeze(0)
+            exists_at_time = exists_at_time.squeeze(0)
+            assert boxes2world.shape[0] == num_actors
+            for actor_idx in range(num_actors):
+                if exists_at_time[actor_idx]:
+                    actor_mask = points_in_box(
+                        points,
+                        boxes2world[actor_idx],
+                        self.dynamic_actors.actor_sizes[actor_idx] + self.dynamic_actors.actor_padding,
+                    )
+                    if actor_mask.any():
+                        world2box = pose_inverse(boxes2world[actor_idx]).reshape(-1, 3, 4)
+                        points_in_local_box = transform_points(points[actor_mask].reshape(-1, 3), world2box)
+                        mirrored_points = points_in_local_box.clone()
+                        mirrored_points[:, 0] *= -1
+                        points_in_local_box = torch.cat([points_in_local_box, mirrored_points], dim=0)
+                        actor_colors = torch.cat([colors[actor_mask], colors[actor_mask]], dim=0)
+                        dynamic_points[actor_idx].append(
+                            torch.cat([points_in_local_box, actor_colors], dim=-1)
+                        )  # x, y, z, r, g, b
 
-            for a in range(n_actors):
-                if not bool(exists[a]):
-                    continue
-                in_box = points_in_box(pts_t, boxes[a], actor_sizes[a])
-                if in_box.any():
-                    local_pts = transform_points_world_to_local(pts_t[in_box], boxes[a])
-                    dynamic_groups[a].append(torch.cat([local_pts, col_t[in_box]], dim=-1))
-                    static_mask = static_mask & (~in_box)
+                        static_mask = static_mask & ~actor_mask
+                    else:
+                        dynamic_points[actor_idx].append(torch.empty((0, 6), device=points.device))
 
-            static_groups.append(torch.cat([pts_t[static_mask], col_t[static_mask]], dim=-1))
+            static_points.append(torch.cat([points[static_mask], colors[static_mask]], dim=-1))  # x, y, z, r, g, b
 
-        static_points = torch.cat(static_groups) if len(static_groups) > 0 else torch.empty((0, 6), device=points.device)
-        if max_static_points > 0 and static_points.shape[0] > max_static_points:
-            idx = torch.randperm(static_points.shape[0], device=static_points.device)[:max_static_points]
-            static_points = static_points[idx]
-        dynamic_points: list[torch.Tensor] = []
-        for a in range(n_actors):
-            if len(dynamic_groups[a]) == 0 and min_points_per_actor > 0:
-                rnd_pos = (torch.rand((min_points_per_actor, 3), device=points.device) - 0.5) * self.dynamic_actors.actor_sizes[a]
-                rnd_col = torch.rand((min_points_per_actor, 3), device=points.device) * 255.0
-                grp = torch.cat([rnd_pos, rnd_col], dim=-1)
-            elif len(dynamic_groups[a]) == 0:
-                grp = torch.empty((0, 6), device=points.device)
-            else:
-                grp = torch.cat(dynamic_groups[a], dim=0)
-            if max_points_per_group > 0 and grp.shape[0] > max_points_per_group:
-                idx = torch.randperm(grp.shape[0], device=grp.device)[:max_points_per_group]
-                grp = grp[idx]
-            dynamic_points.append(grp)
+        # TODO(carlinds): Currently pruning per actor and static scene. Total number of points will be more than max_num_seed_points.
+        dynamic_points = [self.prune_seed_points(torch.cat(points), is_dynamic=True) for points in dynamic_points]
+        static_points = self.prune_seed_points(torch.cat(static_points))
         return static_points, dynamic_points
 
     def init_from_seed_points_with_split(
@@ -763,57 +757,99 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         points_world: torch.Tensor,
         colors: torch.Tensor,
         times: torch.Tensor,
+        trajectories: list[dict[str, Any]],
+        scene_box: SceneBox,
         observer_pts: torch.Tensor,
-        min_points_per_actor: int = 200,
-        max_points_per_group: int = 100_000,
-        max_static_points: int = 2_000_000,
     ) -> None:
         """Initialize from lidar seed points, splitting static/dynamic using trajectories."""
-        if self.dynamic_actors is None or self.dynamic_actors.n_actors == 0:
-            self.default_initialize_from_points(points_world, observer_pts, colors=colors, use_observer_pts=True)
-            return
+        n_far_points: float = 300_000
 
-        static_points, dynamic_points = self.split_seed_points(
-            points_world,
-            colors,
-            times,
-            min_points_per_actor=min_points_per_actor,
-            max_points_per_group=max_points_per_group,
-            max_static_points=max_static_points,
-        )
+        self.dynamic_actors = DynamicActors(DynamicActorsConfig(), trajectories).to(self.device)
 
-        all_positions: list[torch.Tensor] = []
-        all_colors: list[torch.Tensor] = []
-        all_ids: list[torch.Tensor] = []
-        static_id = self.dynamic_actors.n_actors
+        static_points, dynamic_points = self.split_seed_points((points_world, colors, times))
 
-        if static_points.shape[0] > 0:
-            all_positions.append(static_points[:, :3])
-            all_colors.append(static_points[:, 3:6].clamp(0, 255).to(torch.uint8))
-            all_ids.append(torch.full((static_points.shape[0],), static_id, device=self.device, dtype=torch.long))
+        scene_width, scene_length = scene_box.aabb.diff(dim=0)[..., 0].item(), scene_box.aabb.diff(dim=0)[..., 1].item()
+        random_directions = torch.rand(int(n_far_points), 3, device=self.device) - 0.5
+        random_directions[:, -1] = torch.abs(random_directions[:, -1])
+        random_directions = random_directions / random_directions.norm(dim=-1, keepdim=True)
+        random_distances = torch.rand(int(n_far_points), 1, device=self.device)
+        near = min(scene_width, scene_length) / 2
+        far = 1e4
+        random_distances = 1 / (1 / near * (1 - random_distances) + 1 / far * random_distances)
+        far_points = random_directions * random_distances
+        far_points = torch.cat([far_points, torch.randint_like(far_points, low=0, high=255)], dim=-1)
 
-        for actor_idx, group in enumerate(dynamic_points):
-            if group.shape[0] == 0:
+        # randomly sample points within the scene box
+        close_points = torch.rand(int(n_far_points), 3, device=self.device) - 0.5
+        close_points = close_points * torch.tensor([scene_width, scene_length, 50], device=self.device)
+        close_points = torch.cat([close_points, torch.randint_like(close_points, low=0, high=255)], dim=-1)
+
+        static_points = torch.cat([static_points, far_points, close_points], dim=0)
+
+        # Mirror dynamic actor points in actor-local x-axis to build a symmetric initialization.
+        mirrored_dynamic_points: list[torch.Tensor] = []
+        for actor_points in dynamic_points:
+            mirrored_actor_points = actor_points.clone()
+            mirrored_actor_points[:, 0] *= -1
+            mirrored_dynamic_points.append(torch.cat([actor_points, mirrored_actor_points], dim=0))
+
+        dynamic_points = mirrored_dynamic_points
+        all_seed_points = dynamic_points + [static_points]
+        n_actors = len(dynamic_points)
+
+        positions_list: list[torch.Tensor] = []
+        scales_list: list[torch.Tensor] = []
+        rotations_list: list[torch.Tensor] = []
+        densities_list: list[torch.Tensor] = []
+        features_albedo_list: list[torch.Tensor] = []
+        features_specular_list: list[torch.Tensor] = []
+        gaussian_ids_list: list[torch.Tensor] = []
+
+        num_specular_dims = sh_degree_to_specular_dim(self.max_n_features)
+        dtype = torch.float32
+        for actor_idx, seed in enumerate(all_seed_points):
+            if seed.shape[0] == 0:
                 continue
-            all_positions.append(group[:, :3])
-            all_colors.append(group[:, 3:6].clamp(0, 255).to(torch.uint8))
-            all_ids.append(torch.full((group.shape[0],), actor_idx, device=self.device, dtype=torch.long))
 
-        if len(all_positions) == 0:
-            logger.warning("No seed points after split; fallback to default init.")
-            self.default_initialize_from_points(points_world, observer_pts, colors=colors, use_observer_pts=True)
-            return
+            pts = seed[:, :3].to(dtype=dtype, device=self.device)
+            rgb = seed[:, 3:].to(dtype=dtype, device=self.device)
+            rgb = torch.clamp(rgb, 0.0, 255.0) / 255.0
 
-        init_points = torch.cat(all_positions, dim=0)
-        init_colors = torch.cat(all_colors, dim=0)
-        gaussian_ids = torch.cat(all_ids, dim=0)
+            n_points = pts.shape[0]
+            rots = torch.rand((n_points, 4), dtype=dtype, device=self.device)
 
-        self.default_initialize_from_points(init_points, observer_pts, colors=init_colors, use_observer_pts=True)
-        self._set_gaussian_ids_buffer(gaussian_ids)
+            dist = torch.clamp_min(nearest_neighbor_dist_cpuKD(pts), 1e-7)
+            observation_scale = dist * self.conf.model.default_scale_factor
+            scales = self.scale_activation_inv(observation_scale)[:, None].repeat(1, 3)
 
-        n_dynamic = int((gaussian_ids < static_id).sum().item())
-        n_static = int((gaussian_ids == static_id).sum().item())
-        logger.info(f"Seed split init done. static={n_static}, dynamic={n_dynamic}, actors={self.dynamic_actors.n_actors}")
+            densities = self.density_activation_inv(
+                torch.full((n_points, 1), fill_value=self.conf.model.default_density, dtype=dtype, device=self.device)
+            )
+            features_albedo = to_torch(RGB2SH(to_np(rgb)), device=self.device).to(dtype=dtype)
+            features_specular = torch.zeros((n_points, num_specular_dims), dtype=dtype, device=self.device)
+
+            gaussian_id = actor_idx if actor_idx < n_actors else n_actors
+            gaussian_ids = torch.full((n_points,), fill_value=gaussian_id, dtype=torch.long, device=self.device)
+
+            positions_list.append(pts)
+            scales_list.append(scales)
+            rotations_list.append(rots)
+            densities_list.append(densities)
+            features_albedo_list.append(features_albedo)
+            features_specular_list.append(features_specular)
+            gaussian_ids_list.append(gaussian_ids)
+
+        self.positions = torch.nn.Parameter(torch.cat(positions_list, dim=0))
+        self.scale = torch.nn.Parameter(torch.cat(scales_list, dim=0))
+        self.rotation = torch.nn.Parameter(torch.cat(rotations_list, dim=0))
+        self.density = torch.nn.Parameter(torch.cat(densities_list, dim=0))
+        self.features_albedo = torch.nn.Parameter(torch.cat(features_albedo_list, dim=0))
+        self.features_specular = torch.nn.Parameter(torch.cat(features_specular_list, dim=0))
+        self._set_gaussian_ids_buffer(torch.cat(gaussian_ids_list, dim=0))
+
+        self.set_optimizable_parameters()
+        self.validate_fields()
+
 
     def prune_gaussian_ids(self, valid_mask: torch.Tensor) -> None:
         if self.gaussian_ids is not None:

@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
@@ -10,6 +11,8 @@ import pyquaternion
 from PIL import Image
 from torch.utils.data import Dataset
 
+from nerfstudio.data.dataparsers.pandaset_dataparser import PandaSetDataParserConfig
+from nerfstudio.cameras.lidars import transform_points
 from threedgrut.utils.logger import logger
 
 from .camera_models import OpenCVPinholeCameraModelParameters, ShutterType
@@ -81,9 +84,17 @@ class PandasetDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
         self.ray_jitter = ray_jitter
         self.load_cuboids = load_cuboids
         self.downsample_factor = max(1, int(downsample_factor))
+        self.dataparser = PandaSetDataParserConfig(
+            data=Path(path),
+            sequence=sequence,
+            cameras=tuple(cameras),
+            add_missing_points=True,
+            load_cuboids=load_cuboids).setup()
+        self.train_dataparser_outputs = self.dataparser.get_dataparser_outputs(split="train")
+        self.trajectories =  self.train_dataparser_outputs.metadata.get("trajectories")
+        self.scene_box = self.train_dataparser_outputs.scene_box
 
         self._worker_gpu_cache: dict[int, dict[int, tuple[dict, torch.Tensor, torch.Tensor, str, torch.Tensor]]] = {}
-        self._trajectories: list[dict[str, Any]] = []
 
         self.reload()
 
@@ -107,11 +118,6 @@ class PandasetDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
         _, diagonal = get_center_and_diag(self.camera_centers)
         self.cameras_extent = diagonal * 1.1
         self.n_frames = len(self._camera_data)
-
-        if self.load_cuboids and hasattr(self.sequence, "cuboids"):
-            self._trajectories = self._get_actor_trajectories()
-        else:
-            self._trajectories = []
 
         self._worker_gpu_cache.clear()
 
@@ -255,117 +261,49 @@ class PandasetDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
                 return candidate
         raise FileNotFoundError(f"PandaSet file not found for '{raw_path}'. Tried: {candidates}")
 
-    # ------------------------------ trajectories ------------------------------
+    def get_seed_points(self):
+        points_in_world = []
+        returning_masks = []
+        for l2w, pc in zip(
+            self.train_dataparser_outputs.metadata["lidars"].lidar_to_worlds,
+            self.train_dataparser_outputs.metadata["point_clouds"]
+        ):
+            returning = pc[:, :3].norm(dim=-1) < self.train_dataparser_outputs.metadata["lidars"].valid_lidar_distance_threshold
+            returning_masks.append(returning)
+            points_in_world.append(transform_points(pc[returning, :3], l2w))
+        points_in_world = torch.cat([pc_[:, :3] for pc_ in points_in_world], dim=0)
 
-    def _get_actor_trajectories(self) -> list[dict[str, Any]]:
-        cuboids: list[dict[str, Any]] = []
-        n_frames = min(len(self.sequence.camera[f"{name}_camera"].timestamps) for name in self.camera_names)
-        front_cam = self.sequence.camera.get("front_camera") or list(self.sequence.camera.values())[0]
-
-        for i in range(n_frames):
-            frame = self.sequence.cuboids[i]
-            is_allowed = np.array([label in _ALLOWED_RIGID_CLASSES for label in frame["label"]])
-            valid = (~np.array(frame["stationary"])) & is_allowed
-            frame = frame[valid]
-            if not len(frame):
-                continue
-
-            yaw = np.array(frame["yaw"], dtype=np.float32)
-            rot = _yaw_to_rotation_matrix(yaw)
-            pos = np.column_stack(
+        if (
+            "point_clouds_times" in self.train_dataparser_outputs.metadata
+            and self.train_dataparser_outputs.metadata["point_clouds_times"] is not None
+        ):
+            points_in_world_times = torch.cat(
                 [
-                    np.array(frame["position.x"], dtype=np.float32),
-                    np.array(frame["position.y"], dtype=np.float32),
-                    np.array(frame["position.z"], dtype=np.float32),
+                    t_[r_]
+                    for t_, r_ in zip(
+                        self.train_dataparser_outputs.metadata["point_clouds_times"], returning_masks
+                    )
                 ]
             )
-            dims = np.column_stack(
+        else:
+            points_in_world_times = None
+        
+        if (
+            "point_clouds_rgb" in self.train_dataparser_outputs.metadata
+            and self.train_dataparser_outputs.metadata["point_clouds_rgb"] is not None
+        ):
+            points_in_world_rgb = torch.cat(
                 [
-                    np.array(frame["dimensions.x"], dtype=np.float32),
-                    np.array(frame["dimensions.y"], dtype=np.float32),
-                    np.array(frame["dimensions.z"], dtype=np.float32),
+                    c_[r_]
+                    for c_, r_ in zip(
+                        self.train_dataparser_outputs.metadata["point_clouds_rgb"], returning_masks
+                    )
                 ]
             )
-            poses = np.eye(4, dtype=np.float32)[None].repeat(len(frame), axis=0)
-            poses[:, :3, :3] = rot
-            poses[:, :3, 3] = pos
-
-            ts = float(front_cam.timestamps[i])
-            sensor_ids = np.array(frame["cuboids.sensor_id"], dtype=np.int32)
-            for j in range(len(frame)):
-                cuboids.append(
-                    {
-                        "uuid": frame["uuid"].iloc[j] if hasattr(frame["uuid"], "iloc") else np.array(frame["uuid"])[j],
-                        "label": np.array(frame["label"])[j],
-                        "stationary": bool(np.array(frame["stationary"])[j]),
-                        "sensor_ids": int(sensor_ids[j]),
-                        "poses": poses[j],
-                        "dims": dims[j],
-                        "timestamps": np.array(ts, dtype=np.float64),
-                    }
-                )
-        return _cuboids_to_trajectories(cuboids)
-
-    def get_trajectories(self) -> list[dict[str, Any]]:
-        return self._trajectories
-
-    def get_seed_points_from_lidar(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return seed points from lidar as (points_world, colors_uint8, timestamps)."""
-        if not hasattr(self.sequence, "lidar"):
-            return None
-
-        try:
-            import pandas as pd
-        except ImportError:
-            logger.warning("pandas is required to read PandaSet lidar files.")
-            return None
-
-        streams = {name: self.sequence.camera[f"{name}_camera"] for name in self.camera_names}
-        n_cam_frames = min(len(s.timestamps) for s in streams.values())
-        n_lidar_frames = len(self.sequence.lidar._data_structure)
-        n_frames = min(n_cam_frames, n_lidar_frames)
-        front_cam = self.sequence.camera.get("front_camera") or list(self.sequence.camera.values())[0]
-
-        points_world_list: list[np.ndarray] = []
-        colors_list: list[np.ndarray] = []
-        time_list: list[np.ndarray] = []
-
-        for i in range(n_frames):
-            try:
-                lidar_path = self._resolve_dataset_path(str(self.sequence.lidar._data_structure[i]))
-                arr = pd.read_pickle(lidar_path).values
-                if arr.ndim != 2 or arr.shape[0] == 0:
-                    continue
-
-                xyz_lidar = np.asarray(arr[:, :3], dtype=np.float32)
-                lidar_pose = _pandaset_pose_to_matrix(self.sequence.lidar.poses[i])
-                xyz_world = xyz_lidar @ lidar_pose[:3, :3].T + lidar_pose[:3, 3]
-
-                if arr.shape[1] >= 4:
-                    intensity = np.clip(arr[:, 3], 0.0, 255.0).astype(np.uint8)
-                    colors = np.stack([intensity, intensity, intensity], axis=1)
-                else:
-                    colors = np.full((xyz_world.shape[0], 3), 128, dtype=np.uint8)
-
-                # Keep timestamps in the same time base as trajectories (front camera timestamps).
-                t = float(front_cam.timestamps[i])
-                ts = np.full((xyz_world.shape[0],), t, dtype=np.float64)
-
-                points_world_list.append(xyz_world)
-                colors_list.append(colors)
-                time_list.append(ts)
-            except Exception as exc:
-                logger.warning(f"Skip lidar frame {i}: {exc}")
-                continue
-
-        if len(points_world_list) == 0:
-            return None
-
-        points_world = torch.from_numpy(np.concatenate(points_world_list, axis=0)).float()
-        colors = torch.from_numpy(np.concatenate(colors_list, axis=0))
-        timestamps = torch.from_numpy(np.concatenate(time_list, axis=0))
-        logger.info(f"Loaded {points_world.shape[0]} seed points from lidar")
-        return points_world, colors, timestamps
+        else:
+            points_in_world_rgb = torch.rand_like(points_in_world) * 255
+        seed_pts = (points_in_world, points_in_world_rgb, points_in_world_times)
+        return seed_pts
 
     # ------------------------------- cpu->gpu --------------------------------
 
@@ -519,39 +457,6 @@ class PandasetDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
         create_camera_visualization(cam_list)
 
 
-def _yaw_to_rotation_matrix(yaw: np.ndarray) -> np.ndarray:
-    c, s = np.cos(yaw), np.sin(yaw)
-    out = np.zeros((len(yaw), 3, 3), dtype=np.float32)
-    out[:, 0, 0] = c
-    out[:, 0, 1] = -s
-    out[:, 1, 0] = s
-    out[:, 1, 1] = c
-    out[:, 2, 2] = 1
-    return out
-
-
-def _cuboids_to_trajectories(cuboids: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    traj_map: dict[str, list[dict[str, Any]]] = {}
-    for cuboid in cuboids:
-        if cuboid.get("sensor_ids", 0) == 1:
-            continue  # keep behavior close to splatAD parser
-        uid = str(cuboid["uuid"])
-        traj_map.setdefault(uid, []).append(cuboid)
-
-    out = []
-    for _, items in traj_map.items():
-        items = sorted(items, key=lambda x: float(x["timestamps"]))
-        out.append(
-            {
-                "poses": torch.from_numpy(np.stack([x["poses"] for x in items])).float(),
-                "timestamps": torch.from_numpy(np.stack([x["timestamps"] for x in items])),
-                "dims": torch.from_numpy(np.array([x["dims"] for x in items], dtype=np.float32).max(axis=0)),
-                "label": items[0]["label"],
-                "stationary": items[0]["stationary"],
-            }
-        )
-    return out
-
 def _to_frame_time(v) -> Optional[float]:
     """Extract frame_time from batch (handles tensor, list, or scalar from collate)."""
     if v is None:
@@ -572,51 +477,3 @@ def _pandaset_pose_to_matrix(pose: dict) -> np.ndarray:
     pose[:3, :3] = pyquaternion.Quaternion(quaternion).rotation_matrix
     pose[:3, 3] = translation
     return pose
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Quick self-test for PandasetDataset.")
-    parser.add_argument("--path", type=str, required=True, help="Path to PandaSet root (e.g. data/pandaset)")
-    parser.add_argument("--sequence", type=str, default="001", help="Sequence id")
-    parser.add_argument("--split", type=str, default="train", choices=["train", "val"], help="Dataset split")
-    parser.add_argument("--cameras", type=str, default="all", help="Comma-separated cameras or 'all'")
-    parser.add_argument("--test-split-interval", type=int, default=8, help="Train/val split interval")
-    parser.add_argument("--no-cuboids", action="store_true", help="Disable cuboid trajectory loading")
-    parser.add_argument("--skip-gpu-batch", action="store_true", help="Skip get_gpu_batch_with_intrinsics check")
-    args = parser.parse_args()
-
-    cameras = tuple(_ALL_CAMERAS) if args.cameras == "all" else tuple(c.strip() for c in args.cameras.split(",") if c)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    logger.info("Building PandasetDataset for self-test ...")
-    dataset = PandasetDataset(
-        path=args.path,
-        split=args.split,
-        sequence=args.sequence,
-        cameras=cameras,
-        test_split_interval=args.test_split_interval,
-        device=device,
-        load_cuboids=not args.no_cuboids,
-    )
-
-    logger.info(
-        f"Loaded frames={len(dataset)}, cameras={len(dataset.get_camera_names())}, "
-        f"trajectories={len(dataset.get_trajectories())}"
-    )
-    logger.info(f"Scene extent={float(dataset.get_scene_extent()):.4f}")
-
-    sample = dataset[0]
-    logger.info(
-        f"Sample keys={sorted(sample.keys())}, image_shape={tuple(sample['data'].shape)}, "
-        f"camera_idx={sample['camera_idx']}, frame_time={sample.get('frame_time')}"
-    )
-
-    if not args.skip_gpu_batch:
-        batch = {k: [v] for k, v in sample.items()}
-        gpu_batch = dataset.get_gpu_batch_with_intrinsics(batch)
-        logger.info(
-            f"GPU batch rays_ori={tuple(gpu_batch.rays_ori.shape)}, rays_dir={tuple(gpu_batch.rays_dir.shape)}, "
-            f"T_to_world={tuple(gpu_batch.T_to_world.shape)}"
-        )
-    logger.info("PandasetDataset self-test passed.")

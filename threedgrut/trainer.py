@@ -230,13 +230,6 @@ class Trainer3DGRUT:
         4. Initialize the densification buffers in the densificaiton strategy
         """
 
-        # Dynamic actors setup (optional; enabled for datasets exposing trajectories, e.g. PandaSet)
-        get_trajectories = getattr(train_dataset, "get_trajectories", None)
-        trajectories = get_trajectories() if callable(get_trajectories) else []
-        if trajectories:
-            model.set_dynamic_actors(trajectories)
-            logger.info(f"🎬 Loaded dynamic actors: {len(trajectories)} trajectories")
-
         # Initialize
         if conf.resume:  # Load a checkpoint
             logger.info(f"🤸 Loading a pretrained checkpoint from {conf.resume}!")
@@ -312,34 +305,17 @@ class Trainer3DGRUT:
                     observer_points = torch.tensor(
                         train_dataset.get_observer_points(), dtype=torch.float32, device=self.device
                     )
-                    get_seed_fn = getattr(train_dataset, "get_seed_points_from_lidar", None)
-                    seed = get_seed_fn() if callable(get_seed_fn) else None
-                    if seed is None:
-                        logger.warning("No lidar seed points found; fallback to random initialization.")
-                        model.init_from_random_point_cloud(
-                            num_gaussians=conf.initialization.get("num_gaussians", 100_000),
-                            xyz_max=conf.initialization.get("xyz_max", 1.5),
-                            xyz_min=conf.initialization.get("xyz_min", -1.5),
-                        )
-                    else:
-                        seed_points, seed_colors, seed_times = seed
-                        if model.dynamic_actors is not None and model.dynamic_actors.n_actors > 0:
-                            model.init_from_seed_points_with_split(
-                                seed_points.to(self.device),
-                                seed_colors.to(self.device),
-                                seed_times.to(self.device),
-                                observer_points,
-                                min_points_per_actor=conf.initialization.get("min_points_per_actor", 200),
-                                max_points_per_group=conf.initialization.get("max_points_per_group", 100_000),
-                                max_static_points=conf.initialization.get("max_static_points", 2_000_000),
-                            )
-                        else:
-                            model.default_initialize_from_points(
-                                seed_points.to(self.device),
-                                observer_points,
-                                colors=seed_colors.to(self.device),
-                                use_observer_pts=True,
-                            )
+                    trajectories = train_dataset.trajectories
+                    logger.info(f"🎬 Loaded dynamic actors: {len(trajectories)} trajectories")
+                    seed_points, seed_colors, seed_times = train_dataset.get_seed_points()
+                    model.init_from_seed_points_with_split(
+                        seed_points.to(self.device),
+                        seed_colors.to(self.device),
+                        seed_times.to(self.device),
+                        trajectories,
+                        train_dataset.scene_box,
+                        observer_points,
+                    )
                 case _:
                     raise ValueError(
                         f"unrecognized initialization.method {conf.initialization.method}, choose from [colmap, point_cloud, random, checkpoint, pandaset]"

@@ -20,7 +20,6 @@ strategy:
     end_iteration: 15000  # SplatAD stop_split_at
   relocate:
     end_iteration: 15000
-  opacity_threshold: 0.005
   perturb:
     noise_lr: 500000.0
   actor_aware_prune:
@@ -35,9 +34,9 @@ loss:
 
 # SplatAD MCMC: init_opacities=0.005 (mcmc_min_opacity), init_scale=0.2
 # Lower init density reduces opacity loss gradient, avoids mass "dead"
-model:
-  default_density: 0.005
-  default_scale_factor: 0.2
+# model:
+#   default_density: 0.005
+#   default_scale_factor: 0.2
 
 # PandaSet training usually skips periodic val for faster iteration
 val_frequency: 999999
