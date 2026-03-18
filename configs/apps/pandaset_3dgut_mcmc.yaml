@@ -16,27 +16,28 @@ resolution_schedule: 3000
 # Key: init_opacities=0.005 (avoids strong opacity loss gradient), stop_split_at=15000
 strategy:
   add:
-    max_n_gaussians: 5000000
+    start_iteration: 500
     end_iteration: 15000  # SplatAD stop_split_at
   relocate:
+    start_iteration: 500
     end_iteration: 15000
-  perturb:
-    noise_lr: 500000.0
   actor_aware_prune:
+    enabled: false
+    start_iteration: 15001
     end_iteration: 15000
 
 # SplatAD: mcmc_opacity_reg_lambda=0.005, mcmc_scale_reg_lambda=0.001
 loss:
   use_opacity: true
-  lambda_opacity: 0.005
+  lambda_opacity: 0.00000001
   use_scale: true
-  lambda_scale: 0.001
+  lambda_scale: 0.01
 
 # SplatAD MCMC: init_opacities=0.005 (mcmc_min_opacity), init_scale=0.2
 # Lower init density reduces opacity loss gradient, avoids mass "dead"
-# model:
-#   default_density: 0.005
-#   default_scale_factor: 0.2
+model:
+  default_density: 0.5
+  default_scale_factor: 0.2
 
 # PandaSet training usually skips periodic val for faster iteration
 val_frequency: 999999

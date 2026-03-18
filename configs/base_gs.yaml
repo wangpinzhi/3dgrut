@@ -98,6 +98,8 @@ optimizer:
       lr: 0.001 # 3DGS value: 0.001
     scale:
       lr: 0.005 # 3DGS value: 0.005
+    dynamic_actors:
+      lr: 1e-3
 
 scheduler:
   positions:
@@ -110,6 +112,12 @@ scheduler:
 
   density:
     type: skip
+  dynamic_actors:
+    type: exp
+    lr_init: ${optimizer.params.dynamic_actors.lr}
+    lr_final: 1e-4
+    max_steps: 20001
+    warmup_steps: 2500
 
 loss:
   use_l1: true

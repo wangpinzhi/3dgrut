@@ -50,6 +50,7 @@ from nerfstudio.utils.poses import inverse as pose_inverse
 from nerfstudio.data.utils.data_utils import points_in_box
 from nerfstudio.cameras.lidars import transform_points
 from nerfstudio.data.scene_box import SceneBox
+from nerfstudio.cameras.lidars import transform_points_pairwise
 
 
 class MixtureOfGaussians(torch.nn.Module, ExportableModel):
@@ -68,37 +69,6 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
 
     def get_positions(self) -> torch.Tensor:
         return self.positions
-
-    def get_positions_for_render(self, frame_time: Optional[float] = None) -> torch.Tensor:
-        """Return world-space Gaussian positions for rendering."""
-        if frame_time is None or self.dynamic_actors is None or self.gaussian_ids is None:
-            return self.positions
-        query_time = torch.tensor([frame_time], dtype=torch.float32, device=self.device)
-        return self._get_actor_adjusted_positions(self.positions, query_time)
-
-    def _get_actor_adjusted_positions(self, positions_local: torch.Tensor, query_times: torch.Tensor) -> torch.Tensor:
-        """Transform actor-local dynamic Gaussians to world frame at query_times."""
-        if self.dynamic_actors is None or self.gaussian_ids is None or self.dynamic_actors.n_actors == 0:
-            return positions_local
-
-        boxes2world, _ = self.dynamic_actors.get_boxes2world(query_times, flatten=False)
-        boxes2world = boxes2world.squeeze(0)  # [A,4,4]
-        n_actors = self.dynamic_actors.n_actors
-        dynamic_mask = self.gaussian_ids < n_actors
-        if not dynamic_mask.any():
-            return positions_local
-
-        actor_ids = self.gaussian_ids[dynamic_mask].long()
-        actor_pose = boxes2world[actor_ids]  # [N_dyn,4,4]
-
-        R = actor_pose[:, :3, :3]
-        t = actor_pose[:, :3, 3]
-        p_local = positions_local[dynamic_mask]
-        p_world = torch.einsum("nij,nj->ni", R, p_local) + t
-
-        out = positions_local.clone()
-        out[dynamic_mask] = p_world
-        return out
 
     def get_max_n_features(self) -> int:
         return self.max_n_features
@@ -219,6 +189,7 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         self.rotation_activation = get_activation_function("normalize")  # The default value of the dim parameter is 1
 
         self.background = background.make(self.conf.model.background.name, self.conf.model.background)
+        self.dynamic_actors: Optional[DynamicActors] = None
 
         # Gaussian ownership: [0..n_actors-1] dynamic actors, n_actors means static background.
         self.gaussian_ids: Optional[torch.Tensor] = None
@@ -532,7 +503,12 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
             self.set_optimizable_parameters()
         self.validate_fields()
 
-    def init_from_checkpoint(self, checkpoint: dict, setup_optimizer=True):
+    def init_from_checkpoint(
+        self,
+        checkpoint: dict,
+        setup_optimizer: bool = True,
+        trajectories: Optional[list[dict[str, Any]]] = None,
+    ):
         self.positions = checkpoint["positions"]
         self.rotation = checkpoint["rotation"]
         self.scale = checkpoint["scale"]
@@ -548,6 +524,20 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         if self.progressive_training:
             self.feature_dim_increase_interval = checkpoint["feature_dim_increase_interval"]
             self.feature_dim_increase_step = checkpoint["feature_dim_increase_step"]
+
+        dynamic_actors_state = checkpoint.get("dynamic_actors", None)
+        if dynamic_actors_state is not None:
+            if trajectories is None:
+                logger.warning(
+                    "Checkpoint contains dynamic_actors but no trajectories were provided. "
+                    "Skipping dynamic_actors restore."
+                )
+                self.dynamic_actors = None
+            else:
+                self.dynamic_actors = DynamicActors(DynamicActorsConfig(), trajectories).to(self.device)
+                self.dynamic_actors.load_state_dict(dynamic_actors_state)
+        else:
+            self.dynamic_actors = None
 
         self.background.load_state_dict(checkpoint["background"])
         if setup_optimizer:
@@ -610,7 +600,7 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
     def setup_optimizer(self, state_dict=None):
         params = []
         for name, args in self.conf.optimizer.params.items():
-            module = getattr(self, name)
+            module = getattr(self, name, None)
 
             # If the module is a torch.nn.Module, we can add all of its trainable parameters to the optimizer
             if isinstance(module, torch.nn.Module):
@@ -647,7 +637,16 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
     def setup_scheduler(self):
         self.schedulers = {}
         for name, args in self.conf.scheduler.items():
-            if args.type is not None and getattr(self, name).requires_grad:
+            module = getattr(self, name, None)
+            if module is None or args.type is None:
+                continue
+            if isinstance(module, torch.nn.Parameter):
+                is_trainable = module.requires_grad
+            elif isinstance(module, torch.nn.Module):
+                is_trainable = any(p.requires_grad for p in module.parameters())
+            else:
+                is_trainable = False
+            if is_trainable:
                 if name == "positions":
                     self.schedulers[name] = get_scheduler(args.type)(
                         lr_init=args.lr_init * self.scene_extent,
@@ -718,7 +717,7 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         for current_time in unique_seed_point_times:
             points = seed_points[0][seed_points[2] == current_time]
             colors = seed_points[1][seed_points[2] == current_time]
-            static_mask = torch.ones(points.shape[0], dtype=torch.bool)
+            static_mask = torch.ones(points.shape[0], dtype=torch.bool, device=points.device)
             boxes2world, exists_at_time = self.dynamic_actors.get_boxes2world(current_time.unsqueeze(-1), flatten=False)
             boxes2world = boxes2world.squeeze(0)
             exists_at_time = exists_at_time.squeeze(0)
@@ -759,7 +758,6 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         times: torch.Tensor,
         trajectories: list[dict[str, Any]],
         scene_box: SceneBox,
-        observer_pts: torch.Tensor,
     ) -> None:
         """Initialize from lidar seed points, splitting static/dynamic using trajectories."""
         n_far_points: float = 300_000
@@ -860,6 +858,21 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         if self.dynamic_actors is None:
             return
         self._ensure_gaussian_ids()
+    
+    def _ensure_gaussian_ids(self) -> None:
+        """Ensure gaussian_ids exists and matches current number of gaussians."""
+        if self.dynamic_actors is None:
+            return
+        n_gaussians = self.num_gaussians
+        static_id = self.dynamic_actors.n_actors
+        if self.gaussian_ids is None:
+            self._set_gaussian_ids_buffer(torch.full((n_gaussians,), static_id, device=self.device))
+            return
+        if self.gaussian_ids.shape[0] != n_gaussians:
+            ids = torch.full((n_gaussians,), static_id, device=self.device, dtype=torch.long)
+            keep = min(self.gaussian_ids.shape[0], n_gaussians)
+            ids[:keep] = self.gaussian_ids[:keep]
+            self._set_gaussian_ids_buffer(ids)
 
     def set_optimizable_parameters(self):
         self._ensure_gaussian_ids()
@@ -901,6 +914,42 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         optimizable_tensors = self.replace_tensor_to_optimizer(updated_densities, "density")
         self.density = optimizable_tensors["density"]
 
+    def _get_actor_adjusted_means(
+        self, means: torch.Tensor, times: torch.Tensor, ids: torch.Tensor, calc_vels: bool = True
+    ):
+        means_in_world = means.clone()
+        boxes2world, _ = self.dynamic_actors.get_boxes2world(times, flatten=False)
+        boxes2world = boxes2world.squeeze(0)
+        if self.training:
+            flip_matrix = torch.eye(4, device=boxes2world.device).unsqueeze(0).repeat(boxes2world.shape[0], 1, 1)
+            flip_matrix[:, 0, 0] += (
+                (torch.rand(boxes2world.shape[0], device=boxes2world.device)) < 0.5
+            ) * -2
+            boxes2world = boxes2world @ flip_matrix
+        boxes2world = boxes2world[..., :3, :]  # remove the last row of the pose matrix
+        num_actors = self.dynamic_actors.actor_sizes.shape[0]
+        actor_idx = (ids < num_actors).squeeze().nonzero().squeeze()
+        curr_ids = ids.index_select(0, actor_idx).squeeze().to(torch.long)
+
+        vels_in_world = None
+        b2w_per_pt = boxes2world.index_select(dim=0, index=curr_ids)
+        if calc_vels and len(boxes2world) > 0:
+            lin_vel, ang_vel = self.dynamic_actors.get_velocities(times).split([3, 3], dim=-1)
+            lin_vel = lin_vel.squeeze(0).squeeze(0)
+            ang_vel = ang_vel.squeeze(0).squeeze(0)
+
+            vels_in_world = torch.zeros_like(means)
+            angle_vel_in_box = torch.cross(
+                ang_vel.index_select(dim=0, index=curr_ids), means.index_select(0, actor_idx)
+            )
+            vels_in_world[actor_idx] += lin_vel.index_select(dim=0, index=curr_ids) + transform_points_pairwise(
+                angle_vel_in_box, b2w_per_pt, with_translation=False
+            )
+
+        means_in_world[actor_idx] = transform_points_pairwise(means_in_world.index_select(0, actor_idx), b2w_per_pt)
+
+        return means_in_world, vels_in_world
+
     def forward(self, batch: Batch, train=False, frame_id=0) -> dict[str, torch.Tensor]:
         """
         Args:
@@ -912,7 +961,8 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         """
         positions_override = None
         if batch.frame_time is not None:
-            positions_override = self.get_positions_for_render(batch.frame_time)
+            query_time = torch.tensor([float(batch.frame_time)], dtype=torch.float32, device=self.device)
+            positions_override, _ = self._get_actor_adjusted_means(self.positions, query_time, self.gaussian_ids, calc_vels=False)
         return self.renderer.render(self, batch, train, frame_id, positions_override=positions_override)
 
     def trace(self, rays_o, rays_d, T_to_world=None):

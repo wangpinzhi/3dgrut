@@ -190,7 +190,18 @@ def torch_compile(*args, **kwargs) -> Any:
         else:
             return lambda x: x
     else:
-        return torch.compile(*args, **kwargs)
+        # Some PyTorch versions do not support passing `mode` to the eager backend.
+        compile_kwargs = dict(kwargs)
+        if compile_kwargs.get("backend", None) == "eager":
+            compile_kwargs.pop("mode", None)
+        try:
+            return torch.compile(*args, **compile_kwargs)
+        except TypeError as exc:
+            # Fallback for version-specific torch.compile/backend signature mismatches.
+            if "unexpected keyword argument" in str(exc):
+                compile_kwargs.pop("mode", None)
+                return torch.compile(*args, **compile_kwargs)
+            raise
 
 
 def get_orig_class(obj, default=None):

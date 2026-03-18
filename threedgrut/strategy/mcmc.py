@@ -61,6 +61,14 @@ class MCMCStrategy(BaseStrategy):
     - Introduces new Gaussians sampled based on the opacity distribution.
 
     """
+    GAUSSIAN_PARAM_NAMES = [
+        "positions",
+        "density",
+        "scale",
+        "rotation",
+        "features_albedo",
+        "features_specular",
+    ]
 
     def __init__(self, config, model: MixtureOfGaussians) -> None:
         super().__init__(config=config, model=model)
@@ -154,7 +162,9 @@ class MCMCStrategy(BaseStrategy):
         def update_optimizer_fn(key: str, v: torch.Tensor) -> torch.Tensor:
             return v[keep_mask]
 
-        self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+            self._update_param_with_optimizer(
+                update_param_fn, update_optimizer_fn, names=self.GAUSSIAN_PARAM_NAMES
+            )
         self.model.prune_gaussian_ids(keep_mask)
         if self.conf.strategy.print_stats:
             logger.info(f"Actor-aware pruned {n_pruned} gaussians")
@@ -183,11 +193,13 @@ class MCMCStrategy(BaseStrategy):
                 v[sampled_idxs] = 0
                 return v
 
-            self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
-            if self.model.gaussian_ids is not None:
-                ids = self.model.gaussian_ids.clone()
-                ids[dead_idxs] = ids[sampled_idxs]
-                self.model._set_gaussian_ids_buffer(ids)
+            self._update_param_with_optimizer(
+                update_param_fn, update_optimizer_fn, names=self.GAUSSIAN_PARAM_NAMES
+            )
+            # if self.model.gaussian_ids is not None:
+            #     ids = self.model.gaussian_ids.clone()
+            #     ids[dead_idxs] = ids[sampled_idxs]
+            #     self.model._set_gaussian_ids_buffer(ids)
 
         if self.conf.strategy.print_stats:
             logger.info(f"Relocated {n_dead_gaussians} ({n_dead_gaussians / len(densities) * 100:.2f}%) gaussians")
@@ -214,13 +226,15 @@ class MCMCStrategy(BaseStrategy):
                 v_new = torch.zeros((len(sampled_idxs), *v.shape[1:]), device=v.device)
                 return torch.cat([v, v_new])
 
-            self._update_param_with_optimizer(update_param_fn, update_optimizer_fn)
+            self._update_param_with_optimizer(
+                update_param_fn, update_optimizer_fn, names=self.GAUSSIAN_PARAM_NAMES
+            )
             # New gaussians are copies of sampled ones; inherit actor ids (sync uses static_id by default)
-            if self.model.gaussian_ids is not None:
-                ids = self.model.gaussian_ids
-                new_ids = ids[sampled_idxs].clone()
-                self.model._set_gaussian_ids_buffer(torch.cat([ids, new_ids]))
-            self.model.sync_gaussian_ids_after_densification()
+            # if self.model.gaussian_ids is not None:
+            #     ids = self.model.gaussian_ids
+            #     new_ids = ids[sampled_idxs].clone()
+            #     self.model._set_gaussian_ids_buffer(torch.cat([ids, new_ids]))
+            # self.model.sync_gaussian_ids_after_densification()
 
         if self.conf.strategy.print_stats:
             logger.info(

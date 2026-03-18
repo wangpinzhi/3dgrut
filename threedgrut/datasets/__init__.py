@@ -17,6 +17,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from nerfstudio.data.dataparsers.pandaset_dataparser import PandaSetDataParserConfig
+
 from .dataset_colmap import ColmapDataset
 from .dataset_nerf import NeRFDataset
 from .dataset_pandaset import PandasetDataset
@@ -124,25 +126,16 @@ def make(name: str, config, ray_jitter):
             )
         case "pandaset":
             from .dataset_pandaset import PandasetDataset
-
-            load_cuboids = config.dataset.get("load_cuboids", True)
+            dataparser = PandaSetDataParserConfig(add_missing_points=True,).setup()
             train_dataset = PandasetDataset(
-                config.path,
+                dataparser_outputs=dataparser.get_dataparser_outputs(split="train"),
                 split="train",
-                test_split_interval=config.dataset.test_split_interval,
-                sequence=config.dataset.sequence,
-                cameras=tuple(config.dataset.cameras),
                 ray_jitter=ray_jitter,
-                load_cuboids=load_cuboids,
                 downsample_factor=config.dataset.get("downsample_factor", 1),
             )
             val_dataset = PandasetDataset(
-                config.path,
+                dataparser_outputs=dataparser.get_dataparser_outputs(split="val"),
                 split="val",
-                test_split_interval=config.dataset.test_split_interval,
-                sequence=config.dataset.sequence,
-                cameras=tuple(config.dataset.cameras),
-                load_cuboids=load_cuboids,
                 downsample_factor=config.dataset.get("downsample_factor", 1),
             )
         case _:
@@ -193,14 +186,10 @@ def make_test(name: str, config):
             )
         case "pandaset":
             from .dataset_pandaset import PandasetDataset
-
+            dataparser = PandaSetDataParserConfig(add_missing_points=True).setup()
             dataset = PandasetDataset(
-                config.path,
+                dataparser_outputs=dataparser.get_dataparser_outputs(split="val"),
                 split="val",
-                test_split_interval=config.dataset.test_split_interval,
-                sequence=config.dataset.sequence,
-                cameras=tuple(config.dataset.cameras),
-                load_cuboids=config.dataset.get("load_cuboids", True),
                 downsample_factor=config.dataset.get("downsample_factor", 1),
             )
         case _:

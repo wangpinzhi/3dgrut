@@ -234,7 +234,8 @@ class Trainer3DGRUT:
         if conf.resume:  # Load a checkpoint
             logger.info(f"🤸 Loading a pretrained checkpoint from {conf.resume}!")
             checkpoint = torch.load(conf.resume, weights_only=False)
-            model.init_from_checkpoint(checkpoint)
+            trajectories = getattr(train_dataset, "trajectories", None)
+            model.init_from_checkpoint(checkpoint, trajectories=trajectories)
             self.strategy.init_densification_buffer(checkpoint)
             global_step = checkpoint["global_step"]
 
@@ -300,11 +301,9 @@ class Trainer3DGRUT:
                         raise e
                 case "checkpoint":
                     checkpoint = torch.load(conf.initialization.path, weights_only=False)
-                    model.init_from_checkpoint(checkpoint, setup_optimizer=False)
+                    trajectories = getattr(train_dataset, "trajectories", None)
+                    model.init_from_checkpoint(checkpoint, setup_optimizer=False, trajectories=trajectories)
                 case "pandaset":
-                    observer_points = torch.tensor(
-                        train_dataset.get_observer_points(), dtype=torch.float32, device=self.device
-                    )
                     trajectories = train_dataset.trajectories
                     logger.info(f"🎬 Loaded dynamic actors: {len(trajectories)} trajectories")
                     seed_points, seed_colors, seed_times = train_dataset.get_seed_points()
@@ -314,7 +313,6 @@ class Trainer3DGRUT:
                         seed_times.to(self.device),
                         trajectories,
                         train_dataset.scene_box,
-                        observer_points,
                     )
                 case _:
                     raise ValueError(
@@ -713,6 +711,7 @@ class Trainer3DGRUT:
             advance=1,
             step=f"{str(self.global_step)}",
             loss=batch_metrics["losses"]["total_loss"],
+            opacity_loss=batch_metrics["losses"].get("opacity_loss", 0.0),
         )
 
     @torch.cuda.nvtx.range(f"log_training_pass")

@@ -57,6 +57,7 @@ class ViserGUI:
         self.render_height = 1080
         self.terminate_gui = False
         self.show_point_cloud = False
+        self.viz_frame_time = self._infer_viz_frame_time()
 
         # Initialize UI components
         self._init_ui()
@@ -126,18 +127,20 @@ class ViserGUI:
             self.export_button = self.server.gui.add_button("Export Model")
 
     def init_point_cloud(self):
+        points = self._get_viz_positions()
         # Add point cloud for gaussian centers
         self.point_cloud = self.server.scene.add_point_cloud(
             "3dgs object points",
-            points=to_np(self.model.positions),
+            points=to_np(points),
             colors=to_np(self.model.features_albedo),
             point_size=0.001,
         )
 
     def update_point_cloud(self):
         if self.show_point_cloud:
+            points = self._get_viz_positions()
             if self.point_cloud is not None:
-                self.point_cloud.points = to_np(self.model.positions)
+                self.point_cloud.points = to_np(points)
                 self.point_cloud.colors = to_np(self.model.features_albedo)
             else:
                 self.init_point_cloud()
@@ -163,6 +166,25 @@ class ViserGUI:
         c2w[:3, :3] = R
         c2w[:3, 3] = camera.position
         return c2w
+
+    def _infer_viz_frame_time(self) -> Optional[float]:
+        """Infer a default timestamp for dynamic-scene visualization."""
+        dataset = self.train_dataset
+        if dataset is None:
+            return None
+        if hasattr(dataset, "dataparser_outputs"):
+            dpo = dataset.dataparser_outputs
+            cams = getattr(dpo, "cameras", None)
+            if cams is not None and getattr(cams, "times", None) is not None and cams.times.numel() > 0:
+                return float(cams.times[0].item())
+        return None
+
+    def _get_viz_positions(self) -> torch.Tensor:
+        if self.viz_frame_time is None:
+            return self.model.positions
+        query_time = torch.tensor([float(self.viz_frame_time)], dtype=torch.float32, device=self.model.device)
+        means, vels = self.model._get_actor_adjusted_means(self.model.positions, query_time, self.model.gaussian_ids, calc_vels=False)
+        return means.detach().cpu()
 
     def get_w2c(self, camera):
         c2w = self.get_c2w(camera)
@@ -220,6 +242,7 @@ class ViserGUI:
             T_to_world=torch.FloatTensor(C2W).unsqueeze(0),
             rays_ori=torch.zeros((1, window_h, window_w, 3), device=DEFAULT_DEVICE, dtype=torch.float32),
             rays_dir=rays_dir.reshape(1, window_h, window_w, 3),
+            frame_time=self.viz_frame_time,
         )
 
         # Render using model(inputs) instead of model.render()
@@ -230,7 +253,7 @@ class ViserGUI:
             self.render_width = window_w
             self.render_height = window_h
 
-        points = to_np(self.model.positions)
+        points = to_np(self._get_viz_positions())
         points_h = np.concatenate([points, np.ones((points.shape[0], 1))], axis=1)  # (N,4)
         points_cam = (view_matrix @ points_h.T).T  # (N,4)
 

@@ -88,9 +88,14 @@ def quaternion_to_so3(r):
     return R
 
 
-def exponential_scheduler(lr_init, lr_final, max_steps=1000000, type=""):
+def exponential_scheduler(lr_init, lr_final, max_steps=1000000, warmup_steps=0, type=""):
     def helper(step):
-        t = np.clip(step / max_steps, 0, 1)
+        if warmup_steps > 0 and step < warmup_steps:
+            warmup_t = np.clip(step / warmup_steps, 0, 1)
+            return lr_init * warmup_t
+        effective_step = max(0, step - warmup_steps)
+        effective_max_steps = max(1, max_steps - warmup_steps)
+        t = np.clip(effective_step / effective_max_steps, 0, 1)
         log_lerp = np.exp(np.log(lr_init) * (1 - t) + np.log(lr_final) * t)
         return log_lerp
 
